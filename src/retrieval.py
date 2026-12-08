@@ -9,6 +9,9 @@ from sentence_transformers import SentenceTransformer
 DATA_PATH = Path("data/processed/study_chunks.jsonl")
 CHROMA_PATH = "data/processed/chroma_db"
 COLLECTION_NAME = "assigned_studies"
+EMBEDDING_MODEL = "sentence-transformers/all-MiniLM-L6-v2"
+# Keep teammates on the same embedding weights when rebuilding the index.
+EMBEDDING_REVISION = "1110a243fdf4706b3f48f1d95db1a4f5529b4d41"
 
 
 def load_chunks(dataset="studies"):
@@ -31,7 +34,7 @@ def build_vector_store(chunks, dataset="studies"):
     if dataset not in ("studies", "arxiv"):
         raise ValueError("dataset must be 'studies' or 'arxiv'")
 
-    model = SentenceTransformer("all-MiniLM-L6-v2")
+    model = SentenceTransformer(EMBEDDING_MODEL, revision=EMBEDDING_REVISION)
 
     client = chromadb.PersistentClient(path=CHROMA_PATH)
 

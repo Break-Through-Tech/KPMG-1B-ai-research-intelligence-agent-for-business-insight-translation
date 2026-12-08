@@ -22,6 +22,7 @@ GEMINI_MODEL picks the model.
 import argparse
 import json
 import os
+import random
 import re
 import sys
 import time
@@ -32,7 +33,7 @@ load_dotenv()
 
 DEFAULT_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash")
 NOT_ANSWERED = "The retrieved papers don't answer this question."
-RETRYABLE = {429, 500, 503}
+RETRYABLE = {408, 429, 500, 502, 503, 504}
 
 
 SYSTEM_INSTRUCTION = """You summarize AI research papers for KPMG analysts and translate technical findings into clear business implications.
@@ -194,8 +195,8 @@ def expand_neighbor_context(results, chunks, window=1):
     Add neighboring chunks around each retrieved passage.
 
     Retrieval still determines which distinct papers are selected.
-    This function only expands the local context around the best passage
-    from each selected paper.
+    Include each selected paper's opening two chunks (abstract/introduction)
+    as well as local neighbors, so a narrow passage is not the only evidence.
 
     window=1 means:
         previous chunk
@@ -241,6 +242,12 @@ def expand_neighbor_context(results, chunks, window=1):
         except (TypeError, ValueError):
             retrieved_chunk_id = None
 
+        # Only add context from papers selected by retrieval. The opening
+        # chunks supply the paper's scope and findings without hardcoded answers.
+        opening = sorted(
+            [chunk for chunk in chunks if chunk.get("paper_id") == paper_id],
+            key=lambda chunk: int(chunk["chunk_id"]),
+        )[:2]
         neighbors = []
 
         if retrieved_chunk_id is not None:
@@ -277,7 +284,7 @@ def expand_neighbor_context(results, chunks, window=1):
             fallback["text"] = document
             neighbors = [fallback]
 
-        for chunk in neighbors:
+        for chunk in opening + neighbors:
             chunk_id = chunk.get("chunk_id")
 
             key = (
@@ -345,6 +352,38 @@ def expand_neighbor_context(results, chunks, window=1):
 
 # ---------------------------------------------------------------- the model
 
+def gemini_retry_delay(error):
+    """Read Google's RetryInfo or Retry-After without shortening its delay."""
+    delays = [0.0]
+    response = getattr(error, "response", None)
+    headers = getattr(response, "headers", {})
+    try:
+        delays.append(float(headers.get("Retry-After", 0)))
+    except (TypeError, ValueError):
+        pass
+    payload = getattr(error, "details", {})
+    if isinstance(payload, dict):
+        payload = payload.get("error", payload)
+        for detail in payload.get("details", []):
+            if not isinstance(detail, dict):
+                continue
+            if detail.get("@type", "").endswith("google.rpc.RetryInfo"):
+                try:
+                    delays.append(float(str(detail.get("retryDelay", "0s")).removesuffix("s")))
+                except ValueError:
+                    pass
+    return max(delays)
+
+
+def gemini_quota_exhausted(error):
+    """Daily or zero quotas cannot be resolved by immediate retries."""
+    details = json.dumps(getattr(error, "details", {})).lower()
+    return getattr(error, "code", None) == 429 and (
+        any(marker in details for marker in ("perday", "per_day", "per day"))
+        or bool(re.search(r"limit:\s*0(?:\D|$)", details))
+    )
+
+
 def call_gemini(
     prompt,
     model=DEFAULT_MODEL,
@@ -370,16 +409,21 @@ def call_gemini(
             )
 
         client = genai.Client(
-            api_key=api_key
+            api_key=api_key,
+            # This function owns retries; avoid multiplying SDK attempts.
+            http_options=types.HttpOptions(
+                timeout=60000,
+                retry_options=types.HttpRetryOptions(attempts=1),
+            ),
         )
 
     config = types.GenerateContentConfig(
         system_instruction=SYSTEM_INSTRUCTION,
         response_mime_type="application/json",
         response_json_schema=RESPONSE_SCHEMA,
-        temperature=0.2,
     )
 
+    waited = 0.0
     for attempt in range(
         retries + 1
     ):
@@ -403,13 +447,19 @@ def call_gemini(
                 )
                 not in RETRYABLE
                 or attempt == retries
+                or gemini_quota_exhausted(err)
             ):
                 raise
 
-            delay = (
-                wait_s
-                * (2 ** attempt)
+            delay = max(
+                wait_s * (2 ** attempt),
+                gemini_retry_delay(err),
+                60 if err.code == 429 else 0,
             )
+            delay += random.uniform(0, 1)
+            # Return control to the UI for long waits instead of retrying early.
+            if waited + delay > 120:
+                raise
 
             print(
                 f"Gemini returned {err.code}, "
@@ -418,6 +468,7 @@ def call_gemini(
             )
 
             time.sleep(delay)
+            waited += delay
 
 
 def parse_response(text):

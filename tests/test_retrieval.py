@@ -349,7 +349,7 @@ def test_dataset_selection_uses_separate_vector_collections(
     monkeypatch.setattr(
         retrieval,
         "SentenceTransformer",
-        lambda name: Model(),
+        lambda name, **kwargs: Model(),
     )
 
     chunk = {

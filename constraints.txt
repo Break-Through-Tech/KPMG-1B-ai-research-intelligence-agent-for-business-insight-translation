@@ -1,0 +1,19 @@
+# Direct dependencies and embedding stack from the verified Python 3.11 environment.
+# This is a tested version baseline, not a complete transitive lockfile.
+pandas==3.0.6
+numpy==2.4.6
+pypdf==6.20.1
+arxiv==4.0.1
+sentence-transformers==6.1.0
+chromadb==1.5.9
+langchain==1.4.5
+langchain-community==0.4.2
+python-dotenv==1.2.4
+jupyterlab==4.6.4
+google-genai==2.30.0
+pytest==9.1.1
+transformers==5.19.0
+torch==2.14.1
+tokenizers==0.23.3
+huggingface-hub==1.33.0
+safetensors==0.8.0

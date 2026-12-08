@@ -1,4 +1,7 @@
 import argparse
+import hashlib
+import importlib.metadata
+import platform
 import json
 import re
 from pathlib import Path
@@ -38,13 +41,30 @@ def chunk_text(text, chunk_size=200, overlap=40):
     return chunks
 
 
+def study_body(text):
+    """Index the main PDF body, stopping at a standalone bibliography heading.
+
+    Match before whitespace normalization: prose mentioning references must
+    remain intact. Appendices after the bibliography are intentionally excluded.
+    Abstract-only arXiv exploration records do not use this filter.
+    """
+    heading = re.search(
+        r"(?im)^[ \t]*(?:\d+\.?[ \t]+)?(?:references|bibliography)[ \t]*$",
+        text,
+    )
+    return text[:heading.start()] if heading else text
+
+
 def preprocess_papers(papers):
     processed_chunks = []
 
     for paper in papers:
         title = clean_text(paper["title"])
         # Local studies use PDF text; abstract records still work if supplied.
-        text = clean_text(paper.get("text", paper.get("abstract", "")))
+        text = clean_text(
+            study_body(paper["text"]) if "text" in paper
+            else paper.get("abstract", "")
+        )
 
         if not text:
             continue
@@ -93,6 +113,24 @@ if __name__ == "__main__":
     chunks = preprocess_papers(papers)
 
     save_processed_data(chunks, output_path)
+
+    if args.dataset == "studies":
+        manifest = {
+            "preprocessing_version": 2,
+            "python": platform.python_version(),
+            "pypdf": importlib.metadata.version("pypdf"),
+            "chunk_size": 200,
+            "overlap": 40,
+            "scope": "main body before bibliography; excludes trailing appendices",
+            "chunks": len(chunks),
+            "pdf_sha256": {
+                path.name: hashlib.sha256(path.read_bytes()).hexdigest()
+                for path in sorted(Path("data").glob("*.pdf"))
+            },
+        }
+        Path("data/processed/study_manifest.json").write_text(
+            json.dumps(manifest, indent=2) + "\n", encoding="utf-8",
+        )
 
     print(f"Loaded {len(papers)} papers from {args.dataset}")
     print(f"Created {len(chunks)} chunks")

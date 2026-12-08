@@ -1,8 +1,14 @@
 import base64
+import copy
+import hashlib
 import html
+import json
+import math
 import os
 import sys
+import time
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import streamlit as st
 
@@ -16,7 +22,10 @@ SRC = ROOT / "src"
 if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
 
-from generation import expand_neighbor_context, summarize
+from generation import (
+    RESPONSE_SCHEMA, SYSTEM_INSTRUCTION, arxiv_id, expand_neighbor_context,
+    gemini_quota_exhausted, gemini_retry_delay, summarize,
+)
 from retrieval import build_vector_store, load_chunks, search
 
 
@@ -38,6 +47,25 @@ st.set_page_config(
 
 def clean(value):
     return html.escape(str(value or ""))
+
+
+def citation_links(citations, sources):
+    """Only link citations to retrieved arXiv sources, escaping all HTML."""
+    sources_by_id = {str(source.get("id")): source for source in sources}
+    links = []
+    for citation in citations:
+        label = f"[{clean(citation)}]"
+        source = sources_by_id.get(str(citation), {})
+        url = source.get("url", "")
+        parsed = urlsplit(url)
+        if parsed.scheme == "https" and parsed.netloc in ("arxiv.org", "www.arxiv.org"):
+            links.append(
+                f'<a href="{clean(url)}" target="_blank" rel="noopener noreferrer" '
+                f'title="{clean(source.get("title", "Open research paper"))}">{label}</a>'
+            )
+        else:
+            links.append(label)
+    return " · ".join(links) or "No citation"
 
 
 def image_to_base64(path):
@@ -68,14 +96,98 @@ SHIELD_GOLD = image_to_base64(ROOT / "static" / "icons" / "shield-gold.png")
 # ---------------------------------------------------------
 
 @st.cache_resource(show_spinner=False)
-def load_engine():
-    chunks = load_chunks("arxiv")
+def load_engine(chunks):
     collection, model = build_vector_store(chunks, "arxiv")
-    return chunks, collection, model
+    return collection, model
+
+
+def suggested_questions(chunks):
+    """Offer questions only for papers present in the active collection."""
+    papers = {}
+    for chunk in chunks:
+        source_id = arxiv_id(str(chunk.get("paper_id", "")))
+        title = str(chunk.get("title", "")).strip()
+        if source_id and title:
+            papers.setdefault(source_id, title)
+
+    curated = [
+        (
+            "2610.13663", "Model tuning",
+            "How can multi-agent AI systems automate the tuning of specialized neural network models?",
+        ),
+        (
+            "2610.13693", "Model calibration",
+            "How can calibration during training simplify neural network development?",
+        ),
+        (
+            "2610.13806", "Feature lifecycle",
+            "How can a company identify and safely remove unnecessary features from recommender systems?",
+        ),
+    ]
+    examples = [
+        {"source_id": source_id, "tag": tag, "question": question}
+        for source_id, tag, question in curated
+        if source_id in papers
+    ]
+    selected = {example["source_id"] for example in examples}
+    for source_id, title in papers.items():
+        if len(examples) >= 3:
+            break
+        if source_id not in selected:
+            examples.append({
+                "source_id": source_id,
+                "tag": "Current research",
+                "question": f'What does the study "{title}" find, and what are its potential business implications?',
+            })
+    return examples
+
+
+@st.cache_data(ttl=3600, max_entries=64, show_spinner=False)
+def cached_summary(question, context, model, credential_scope, prompt_version, _retry_until=0):
+    # Context, model, prompt version and credential scope are all cache keys.
+    # The cooldown is deliberately excluded: cached answers need no API call.
+    if time.time() < _retry_until:
+        raise ModelCooldown(
+            f"Wait {wait_time(_retry_until - time.time())} before making another "
+            f"new request to {model}. Cached responses remain available."
+        )
+    result = summarize(question, context, model=model)
+    if result.get("note"):
+        raise RuntimeError(result["note"])
+    return result
+
+
+class ModelCooldown(RuntimeError):
+    """This model is cooling down; no API request has been sent."""
+
+
+def wait_time(seconds):
+    seconds = max(1, math.ceil(seconds))
+    hours, remainder = divmod(seconds, 3600)
+    minutes, seconds = divmod(remainder, 60)
+    return " ".join(
+        f"{value} {unit}{'s' if value != 1 else ''}"
+        for value, unit in ((hours, "hour"), (minutes, "minute"), (seconds, "second"))
+        if value
+    )
+
+
+def active_model():
+    return os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
+
+
+def credential_scope():
+    return hashlib.sha256(os.getenv("GEMINI_API_KEY", "").encode()).hexdigest()
+
+
+def request_scope():
+    return f"{credential_scope()}:{active_model()}"
 
 
 def ask_agent(question):
-    chunks, collection, model = load_engine()
+    question = " ".join(question.split())
+    chunks = load_chunks("arxiv")
+    collection, model = load_engine(chunks)
 
     results = search(
         question,
@@ -90,15 +202,12 @@ def ask_agent(question):
         window=1,
     )
 
-    gemini_model = os.getenv(
-        "GEMINI_MODEL",
-        "gemini-3.5-flash-lite",
-    )
-
-    return summarize(
-        question,
-        context,
-        model=gemini_model,
+    prompt_version = hashlib.sha256(
+        (SYSTEM_INSTRUCTION + json.dumps(RESPONSE_SCHEMA, sort_keys=True)).encode()
+    ).hexdigest()
+    return cached_summary(
+        question, context, active_model(), credential_scope(), prompt_version,
+        _retry_until=st.session_state.model_cooldowns.get(request_scope(), 0),
     )
 
 
@@ -113,6 +222,8 @@ defaults = {
     "history": [],
     "saved_insights": [],
     "evaluation_runs": [],
+    "model_cooldowns": {},
+    "quota_details": {},
 }
 
 for key, value in defaults.items():
@@ -153,16 +264,16 @@ def save_current_result():
         return
 
     question = result.get("question", "")
-    exists = any(
-        item.get("question") == question
-        for item in st.session_state.saved_insights
-    )
+    saved_item = {"question": question, "result": copy.deepcopy(result)}
+    for index, item in enumerate(st.session_state.saved_insights):
+        if item.get("question") == question:
+            if item["result"] == result:
+                return "unchanged"
+            st.session_state.saved_insights[index] = saved_item
+            return "updated"
 
-    if not exists:
-        st.session_state.saved_insights.insert(
-            0,
-            {"question": question, "result": result},
-        )
+    st.session_state.saved_insights.insert(0, saved_item)
+    return "saved"
 
 
 def record_run(question, result):
@@ -240,7 +351,7 @@ st.html(
     section[data-testid="stSidebar"] {
         width: 250px !important;
         min-width: 250px !important;
-        background: #F3F1EC
+        background: #F3F1EC;
         border-right: 1px solid #DDD8CE;
     }
 
@@ -685,8 +796,16 @@ st.html(
         border-radius: 11px;
         border: 1px solid #cfd9e7;
         background: white;
+        color: var(--ink);
+        -webkit-text-fill-color: var(--ink);
         font-size: 14px;
         padding-left: 15px;
+    }
+
+    div[data-testid="stTextInput"] input::placeholder {
+        color: var(--muted);
+        -webkit-text-fill-color: var(--muted);
+        opacity: 1;
     }
 
     div[data-testid="stTextInput"] input:focus {
@@ -694,14 +813,44 @@ st.html(
         box-shadow: 0 0 0 2px rgba(66,110,180,.08);
     }
 
-    .stButton > button[kind="primary"] {
+    .stButton > button[kind="primary"],
+    div[data-testid="stFormSubmitButton"] > button[kind="primaryFormSubmit"] {
         background: linear-gradient(
             135deg,
             #c59a48,
             #ad802e
         );
-        color: white;
+        color: var(--ink);
         border: none;
+    }
+
+    [data-testid="stMetricValue"] {
+        color: var(--ink);
+    }
+
+    [data-testid="stMetricLabel"],
+    [data-testid="stMetricLabel"] p {
+        color: var(--muted);
+    }
+
+    div[data-testid="stExpander"] details {
+        background: var(--panel);
+        border-color: var(--line);
+    }
+
+    div[data-testid="stExpander"] summary,
+    div[data-testid="stExpander"] summary p {
+        color: var(--ink);
+        background: var(--panel);
+    }
+
+    div[data-testid="stExpander"] summary:hover {
+        background: var(--blue-soft);
+    }
+
+    div[data-testid="stExpanderDetails"] {
+        background: var(--panel);
+        color: var(--ink);
     }
 
     .stButton > button[kind="secondary"] {
@@ -1039,37 +1188,25 @@ if st.session_state.page == "Home":
     )
 
     st.html('<div class="section-title">Suggested research questions</div>')
+    try:
+        examples = suggested_questions(load_chunks("arxiv"))
+    except FileNotFoundError:
+        examples = []
+    if examples:
+        st.caption("Based on papers in the current arXiv collection.")
+    else:
+        st.info("Suggested questions will appear once the arXiv research collection is available.")
 
-    q1, q2, q3 = st.columns(3)
-
-    examples = [
-        (
-            "AI cost strategy",
-            "How can a company choose between cheaper and more capable AI models while controlling cost?",
-            q1,
-        ),
-        (
-            "Workflow intelligence",
-            "How can organizations turn recorded computer activity into reusable workflow knowledge?",
-            q2,
-        ),
-        (
-            "Agentic AI improvement",
-            "How could AI agents help a company improve algorithms instead of only optimizing hardware performance?",
-            q3,
-        ),
-    ]
-
-    for index, (tag, question_text, column) in enumerate(examples, start=1):
+    columns = st.columns(len(examples)) if examples else []
+    for index, (example, column) in enumerate(zip(examples, columns), start=1):
+        tag = example["tag"]
+        question_text = example["question"]
         with column:
             st.html(
                 f"""
                 <div class="topic-card">
                     <div class="topic-tag">{clean(tag)}</div>
                     <div class="topic-title">{clean(question_text)}</div>
-                    <div class="topic-copy">
-                        Open this question in the research workspace.
-                    </div>
                 </div>
                 """
             )
@@ -1128,6 +1265,8 @@ elif st.session_state.page == "Research":
     st.caption(
         "The agent answers only from the current research collection and may refuse when evidence is insufficient."
     )
+    st.caption("Repeated questions reuse a response for up to one hour when the research and model are unchanged.")
+    st.caption(f"Model: {active_model()}")
 
     if ask_clicked:
         question_text = question.strip()
@@ -1142,10 +1281,36 @@ elif st.session_state.page == "Research":
                 st.session_state.result = result
                 record_run(question_text, result)
 
-            except Exception as error:
-                st.error("The research pipeline could not complete this request.")
+            except ModelCooldown as error:
+                st.warning(str(error))
+                st.link_button("Check Google API usage and limits", "https://aistudio.google.com/rate-limit")
                 with st.expander("Technical details"):
-                    st.code(str(error))
+                    st.code(st.session_state.quota_details.get(request_scope(), "No additional details available."))
+            except Exception as error:
+                code = getattr(error, "code", None)
+                if code == 429:
+                    delay = max(60, gemini_retry_delay(error))
+                    st.session_state.model_cooldowns[request_scope()] = time.time() + delay
+                    if gemini_quota_exhausted(error):
+                        st.error("Google reports a daily or unavailable quota. Short retries will not resolve this; check the project's model quota and billing in Google AI Studio.")
+                    else:
+                        message = f"Google's quota for {active_model()} was reached. Wait at least {wait_time(delay)} before a new request to this model."
+                        if st.session_state.result:
+                            message += " Your previous response is still available below."
+                        st.warning(message)
+                    st.link_button("Check Google API usage and limits", "https://aistudio.google.com/rate-limit")
+                elif code in (500, 502, 503, 504):
+                    st.warning("Google's service is temporarily unavailable after retries. Please try again later.")
+                else:
+                    st.error("The research pipeline could not complete this request.")
+                with st.expander("Technical details"):
+                    message = str(error)
+                    api_key = os.getenv("GEMINI_API_KEY")
+                    if api_key:
+                        message = message.replace(api_key, "[redacted]")
+                    if code == 429:
+                        st.session_state.quota_details[request_scope()] = message
+                    st.code(message)
 
     result = st.session_state.get("result")
 
@@ -1159,17 +1324,26 @@ elif st.session_state.page == "Research":
             st.caption(result.get("question", ""))
 
         with save_col:
+            existing = next(
+                (item for item in st.session_state.saved_insights
+                 if item.get("question") == result.get("question")),
+                None,
+            )
+            save_label = (
+                "Update saved insight"
+                if existing and existing["result"] != result
+                else "Save insight"
+            )
             if st.button(
-                "Save insight",
+                save_label,
                 key="save_result",
                 use_container_width=True,
             ):
-                before = len(st.session_state.saved_insights)
-                save_current_result()
-                after = len(st.session_state.saved_insights)
-
-                if after > before:
+                status = save_current_result()
+                if status == "saved":
                     st.success("Saved.")
+                elif status == "updated":
+                    st.success("Saved insight updated.")
                 else:
                     st.info("Already saved.")
 
@@ -1179,11 +1353,7 @@ elif st.session_state.page == "Research":
                 start=1,
             ):
                 citations = finding.get("citations", [])
-                citation_text = (
-                    " · ".join(f"[{clean(c)}]" for c in citations)
-                    if citations
-                    else "No citation"
-                )
+                citation_text = citation_links(citations, result.get("sources", []))
 
                 st.html(
                     f"""
@@ -1321,12 +1491,10 @@ elif st.session_state.page == "Saved Insights":
 
                         citations = finding.get("citations", [])
                         if citations:
-                            st.caption(
-                                "Sources: "
-                                + ", ".join(
-                                    f"[{citation}]"
-                                    for citation in citations
-                                )
+                            st.html(
+                                '<div class="source-meta">Sources: '
+                                + citation_links(citations, result.get("sources", []))
+                                + '</div>'
                             )
                 else:
                     st.warning(

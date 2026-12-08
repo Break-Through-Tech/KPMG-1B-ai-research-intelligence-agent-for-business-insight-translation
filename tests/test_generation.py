@@ -632,3 +632,71 @@ def test_call_gemini_explains_a_missing_key(
         match="GEMINI_API_KEY",
     ):
         call_gemini("prompt")
+
+
+def api_error(code=429, message="rate limited", details=None):
+    from google.genai import errors
+    return errors.APIError(code, {"error": {
+        "message": message, "details": details or [],
+    }})
+
+
+def fake_client(outcomes):
+    from unittest.mock import Mock
+    return type("Client", (), {"models": type("Models", (), {
+        "generate_content": Mock(side_effect=outcomes),
+    })()})()
+
+
+def test_retry_respects_google_delay_and_adds_jitter(monkeypatch):
+    error = api_error(details=[{
+        "@type": "type.googleapis.com/google.rpc.RetryInfo", "retryDelay": "42.5s",
+    }])
+    client = fake_client([error, type("Response", (), {"text": "{}"})()])
+    waits = []
+    monkeypatch.setattr(generation.time, "sleep", waits.append)
+    monkeypatch.setattr(generation.random, "uniform", lambda *_: 0.25)
+    assert call_gemini("prompt", client=client) == "{}"
+    assert waits == [60.25]
+
+
+@pytest.mark.parametrize("message", [
+    "Quota exceeded: GenerateRequestsPerDayPerProjectPerModel",
+    "Quota exceeded for requests, limit: 0",
+])
+def test_daily_or_zero_quota_does_not_retry(monkeypatch, message):
+    from google.genai import errors
+    client = fake_client([api_error(message=message)])
+    waits = []
+    monkeypatch.setattr(generation.time, "sleep", waits.append)
+    with pytest.raises(errors.APIError):
+        call_gemini("prompt", client=client)
+    assert client.models.generate_content.call_count == 1
+    assert waits == []
+
+
+def test_long_google_delay_returns_control_without_retry(monkeypatch):
+    from google.genai import errors
+    error = api_error(details=[{
+        "@type": "type.googleapis.com/google.rpc.RetryInfo", "retryDelay": "180s",
+    }])
+    client = fake_client([error])
+    waits = []
+    monkeypatch.setattr(generation.time, "sleep", waits.append)
+    with pytest.raises(errors.APIError):
+        call_gemini("prompt", client=client)
+    assert waits == []
+    assert client.models.generate_content.call_count == 1
+
+
+def test_created_client_has_only_one_retry_layer(monkeypatch):
+    from google import genai
+    captured = {}
+    client = fake_client([type("Response", (), {"text": "{}"})()])
+    def create_client(**kwargs):
+        captured.update(kwargs)
+        return client
+    monkeypatch.setenv("GEMINI_API_KEY", "test-only-key")
+    monkeypatch.setattr(genai, "Client", create_client)
+    assert call_gemini("prompt") == "{}"
+    assert captured["http_options"].retry_options.attempts == 1
