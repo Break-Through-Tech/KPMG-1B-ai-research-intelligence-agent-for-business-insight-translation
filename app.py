@@ -939,7 +939,7 @@ with st.sidebar:
             key=f"nav_{page}",
             icon=workspace_icons[page],
             type="primary" if st.session_state.page == page else "secondary",
-            use_container_width=True,
+            width="stretch",
             on_click=go,
             args=(page,),
         )
@@ -957,7 +957,7 @@ with st.sidebar:
             key=f"nav_{page}",
             icon=quality_icons[page],
             type="primary" if st.session_state.page == page else "secondary",
-            use_container_width=True,
+            width="stretch",
             on_click=go,
             args=(page,),
         )
@@ -1074,7 +1074,7 @@ if st.session_state.page == "Home":
             "Start research",
             key="home_start",
             type="primary",
-            use_container_width=True,
+            width="stretch",
         ):
             st.session_state.page = "Research"
             st.rerun()
@@ -1213,7 +1213,7 @@ if st.session_state.page == "Home":
             st.button(
                 "Open in Research",
                 key=f"example_{index}",
-                use_container_width=True,
+                width="stretch",
                 on_click=open_example,
                 args=(question_text,),
             )
@@ -1228,7 +1228,7 @@ if st.session_state.page == "Home":
                 if st.button(
                     "Reopen",
                     key=f"home_recent_{question_text}",
-                    use_container_width=True,
+                    width="stretch",
                 ):
                     open_history(question_text)
                     st.rerun()
@@ -1260,7 +1260,7 @@ elif st.session_state.page == "Research":
             ask_clicked = st.form_submit_button(
                 "Run research",
                 type="primary",
-                use_container_width=True,
+                width="stretch",
             )
     st.caption(
         "The agent answers only from the current research collection and may refuse when evidence is insufficient."
@@ -1337,7 +1337,7 @@ elif st.session_state.page == "Research":
             if st.button(
                 save_label,
                 key="save_result",
-                use_container_width=True,
+                width="stretch",
             ):
                 status = save_current_result()
                 if status == "saved":
@@ -1535,7 +1535,7 @@ elif st.session_state.page == "History":
                 if st.button(
                     "Open",
                     key=f"history_open_{index}",
-                    use_container_width=True,
+                    width="stretch",
                 ):
                     open_history(question_text)
                     st.rerun()
@@ -1769,7 +1769,7 @@ elif st.session_state.page == "Evaluation":
 
                     st.dataframe(
                         rows,
-                        use_container_width=True,
+                        width="stretch",
                         hide_index=True,
                     )
 
